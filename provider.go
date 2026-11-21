@@ -3,6 +3,7 @@ package dreamhost
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,9 +55,12 @@ func (p *Provider) addDNSRecords(ctx context.Context, zone string, records []lib
 	for _, record := range records {
 		apiInputRecord := apiDnsRecordInputFromRecord(record, zone)
 		err := p.client.AddDNSRecord(ctx, apiInputRecord)
-		if err == nil {
-			createdRecords = append(createdRecords, record)
+		// an identical record is what the caller asked for, e.g., an ACME
+		// challenge left over from an interrupted attempt
+		if err != nil && !strings.Contains(err.Error(), "record_already_exists") {
+			return createdRecords, err
 		}
+		createdRecords = append(createdRecords, record)
 	}
 
 	return createdRecords, nil
@@ -68,9 +72,10 @@ func (p *Provider) removeDNSRecords(ctx context.Context, zone string, records []
 	for _, record := range records {
 		apiInputRecord := apiDnsRecordInputFromRecord(record, zone)
 		err := p.client.RemoveDNSRecord(ctx, apiInputRecord)
-		if err == nil {
-			deletedRecords = append(deletedRecords, record)
+		if err != nil && !strings.Contains(err.Error(), "no_such_record") {
+			return deletedRecords, err
 		}
+		deletedRecords = append(deletedRecords, record)
 	}
 
 	return deletedRecords, nil
@@ -90,13 +95,17 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 		return nil, err
 	}
 
-	// Verify each TXT record has been propagated before returning success
-	// Dreamhost seems to take a particularly long time to propagate new TXT records
+	// DreamHost's nameservers take minutes to agree on a new TXT record, and
+	// an ACME CA may query any of them, so wait for ALL of them
+	nameservers, err := net.DefaultResolver.LookupNS(ctx, zone)
+	if err != nil {
+		return nil, err
+	}
 	for _, record := range created {
 		rr := record.RR()
 		if rr.Type == "TXT" {
 			fqdn := rr.Name + "." + zone
-			err := p.waitForPropagation(ctx, fqdn, rr.Data)
+			err := p.waitForPropagation(ctx, nameservers, fqdn, rr.Data)
 			if err != nil {
 				return nil, err
 			}
@@ -130,27 +139,59 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 	return p.removeDNSRecords(ctx, zone, records)
 }
 
-func (p *Provider) waitForPropagation(ctx context.Context, fqdn string, expectedValue string) error {
-	p.getLogger().Info("[dreamhost] waiting for TXT record to propagate...", zap.String("fqdn",fqdn))
+// waitForPropagation polls each of nameservers directly until every one of
+// them serves expectedValue at fqdn, or ctx is done.
+func (p *Provider) waitForPropagation(ctx context.Context, nameservers []*net.NS, fqdn string, expectedValue string) error {
+	logger := p.getLogger().With(zap.String("fqdn", fqdn))
+	logger.Info("[dreamhost] waiting for TXT record to propagate")
+	pending := nameservers
 	for {
-		records, err := net.DefaultResolver.LookupTXT(ctx, fqdn)
-		if err == nil {
-			for _, r := range records {
-				if r == expectedValue {
-					p.getLogger().Info("[dreamhost] TXT record found, propagation verified")
-					return nil
-				}
+		var stillPending []*net.NS
+		for _, ns := range pending {
+			if !hasTXT(ctx, ns.Host, fqdn, expectedValue) {
+				stillPending = append(stillPending, ns)
 			}
-			p.getLogger().Info("[dreamhost] TXT record not yet visible, retrying in 15s")
-		} else {
-			p.getLogger().Info("[dreamhost] lookup error, retrying in 15s", zap.String("error",err.Error()))
 		}
-		select{
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(15 * time.Second):
+		if len(stillPending) == 0 {
+			logger.Info("[dreamhost] TXT record visible on all nameservers")
+			return nil
+		}
+		pending = stillPending
+
+		hosts := make([]string, len(pending))
+		for i, ns := range pending {
+			hosts[i] = ns.Host
+		}
+		logger.Info("[dreamhost] TXT record not yet visible, retrying in 15s",
+			zap.Strings("nameservers", hosts))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Second):
 		}
 	}
+}
+
+// hasTXT reports whether nameserver serves value at fqdn. It queries the
+// nameserver directly so no recursive resolver's cache is involved.
+func hasTXT(ctx context.Context, nameserver, fqdn, value string) bool {
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, net.JoinHostPort(nameserver, "53"))
+		},
+	}
+	records, err := r.LookupTXT(ctx, fqdn)
+	if err != nil {
+		return false
+	}
+	for _, rec := range records {
+		if rec == value {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Provider) getLogger() *zap.Logger {
@@ -162,8 +203,8 @@ func (p *Provider) getLogger() *zap.Logger {
 
 // Interface guards
 var (
-	_ libdns.RecordGetter	= (*Provider)(nil)
+	_ libdns.RecordGetter   = (*Provider)(nil)
 	_ libdns.RecordAppender = (*Provider)(nil)
-	_ libdns.RecordSetter	= (*Provider)(nil)
-	_ libdns.RecordDeleter	= (*Provider)(nil)
+	_ libdns.RecordSetter   = (*Provider)(nil)
+	_ libdns.RecordDeleter  = (*Provider)(nil)
 )
