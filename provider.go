@@ -30,11 +30,19 @@ func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record
 		return nil, err
 	}
 
+	// a record libdns can't parse is given back as it came, so one oddly
+	// shaped record doesn't hide the rest of the zone from the caller
 	var records []libdns.Record
 	for _, rec := range apiRecords {
-		r, err := libdns.RR{Name: rec.Name, Type: rec.Type, Data: rec.Value}.Parse()
+		rr := libdns.RR{Name: rec.Name, Type: rec.Type, Data: rec.Value}
+		r, err := rr.Parse()
 		if err != nil {
-			return nil, err
+			p.getLogger().Warn("[dreamhost] returning a record unparsed",
+				zap.String("zone", zone),
+				zap.String("name", rec.Name),
+				zap.String("type", rec.Type),
+				zap.Error(err))
+			r = rr
 		}
 		records = append(records, r)
 	}
@@ -140,7 +148,7 @@ func (p *Provider) setGroup(ctx context.Context, zone, name, typ string, records
 		rr := record.RR()
 		found := false
 		for i, rec := range existing {
-			if !kept[i] && rec.Fields[field] == rr.Data {
+			if !kept[i] && rec.field(field) == rr.Data {
 				kept[i], found = true, true
 				break
 			}

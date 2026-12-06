@@ -36,12 +36,26 @@ var fieldNames = map[string]string{
 }
 
 type apiRecord struct {
-	Name   string            `json:"name"`
-	Type   string            `json:"type"`
-	Value  string            `json:"value,omitempty"`
-	Fields map[string]string `json:"fields,omitempty"`
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value string `json:"value,omitempty"`
+	// Fields holds the record's parts by name. some are numbers (e.g., an
+	// MX priority, an SRV port), so values are whatever the JSON holds
+	Fields map[string]any `json:"fields,omitempty"`
 	// IsProtected marks a record DreamHost manages, which can't be changed
 	IsProtected bool `json:"isProtected,omitempty"`
+}
+
+// field is the record's field name as text, or "" when it has none.
+func (r apiRecord) field(name string) string {
+	switch v := r.Fields[name].(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 type apiTask struct {
@@ -153,7 +167,7 @@ func (p *Provider) createRecord(ctx context.Context, zone string, rr libdns.RR) 
 	body := map[string][]apiRecord{"records": {{
 		Name:   rr.Name,
 		Type:   rr.Type,
-		Fields: map[string]string{field: rr.Data},
+		Fields: map[string]any{field: rr.Data},
 	}}}
 	var task apiTask
 	err := p.do(ctx, http.MethodPost, zonePath(zone), body, &task)
@@ -182,7 +196,7 @@ func (p *Provider) deleteRecord(ctx context.Context, zone string, rr libdns.RR) 
 		return err
 	}
 	for _, rec := range existing {
-		if rec.Fields[field] != rr.Data {
+		if rec.field(field) != rr.Data {
 			continue
 		}
 		return p.deleteAPIRecord(ctx, zone, rec)
@@ -230,7 +244,7 @@ func (p *Provider) updateRecord(ctx context.Context, zone string, current apiRec
 	}
 	body := map[string]apiRecord{
 		"currentRecord": {Name: current.Name, Type: current.Type, Value: current.Value},
-		"newRecord":     {Name: rr.Name, Type: rr.Type, Fields: map[string]string{field: rr.Data}},
+		"newRecord":     {Name: rr.Name, Type: rr.Type, Fields: map[string]any{field: rr.Data}},
 	}
 	var task apiTask
 	if err := p.do(ctx, http.MethodPut, zonePath(zone), body, &task); err != nil {
