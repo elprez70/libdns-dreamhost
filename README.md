@@ -7,4 +7,4 @@ This package implements the [libdns interfaces](https://github.com/libdns/libdns
 
 # Configuration
 This provider expects the following configuration:
- * api_key - a DreamHost API key with the DNS permissions, obtained [here](https://panel.dreamhost.com/?tree=home.api).
+ * api_key - a DreamHost API key with Full Access to DNS, from [the API dashboard](https://panel.dreamhost.com/?tree=api.dashboard).
