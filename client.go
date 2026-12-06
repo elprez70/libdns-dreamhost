@@ -40,6 +40,8 @@ type apiRecord struct {
 	Type   string            `json:"type"`
 	Value  string            `json:"value,omitempty"`
 	Fields map[string]string `json:"fields,omitempty"`
+	// IsProtected marks a record DreamHost manages, which can't be changed
+	IsProtected bool `json:"isProtected,omitempty"`
 }
 
 type apiTask struct {
@@ -183,31 +185,64 @@ func (p *Provider) deleteRecord(ctx context.Context, zone string, rr libdns.RR) 
 		if rec.Fields[field] != rr.Data {
 			continue
 		}
-		body := map[string]apiRecord{"record": {
-			Name:  rec.Name,
-			Type:  rec.Type,
-			Value: rec.Value,
-		}}
-		var task apiTask
-		err := p.do(ctx, http.MethodDelete, zonePath(zone), body, &task)
-		if isCode(err, "dns_record_not_found") {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		p.getLogger().Info("[dreamhost] deleting DNS record",
-			zap.String("zone", zone),
-			zap.String("name", rec.Name),
-			zap.String("value", rec.Value),
-			zap.String("task_id", task.TaskID))
-		return nil
+		return p.deleteAPIRecord(ctx, zone, rec)
 	}
 	p.getLogger().Info("[dreamhost] no DNS record to delete",
 		zap.String("zone", zone),
 		zap.String("name", rr.Name),
 		zap.String("data", rr.Data))
 	return nil
+}
+
+// deleteAPIRecord asks DreamHost to remove rec, a record as listRecords
+// returned it, and a record that's already gone counts as success. like
+// deleteRecord, it doesn't wait for the task.
+func (p *Provider) deleteAPIRecord(ctx context.Context, zone string, rec apiRecord) error {
+	body := map[string]apiRecord{"record": {
+		Name:  rec.Name,
+		Type:  rec.Type,
+		Value: rec.Value,
+	}}
+	var task apiTask
+	err := p.do(ctx, http.MethodDelete, zonePath(zone), body, &task)
+	if isCode(err, "dns_record_not_found") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p.getLogger().Info("[dreamhost] deleting DNS record",
+		zap.String("zone", zone),
+		zap.String("name", rec.Name),
+		zap.String("value", rec.Value),
+		zap.String("task_id", task.TaskID))
+	return nil
+}
+
+// updateRecord replaces current, a record as listRecords returned it, with
+// rr in one change, and waits for DreamHost to apply it. replacing in place
+// means the name is never left without a record, as it would be between a
+// delete and a create.
+func (p *Provider) updateRecord(ctx context.Context, zone string, current apiRecord, rr libdns.RR) error {
+	field, ok := fieldNames[rr.Type]
+	if !ok {
+		return fmt.Errorf("dreamhost: record type %s isn't supported", rr.Type)
+	}
+	body := map[string]apiRecord{
+		"currentRecord": {Name: current.Name, Type: current.Type, Value: current.Value},
+		"newRecord":     {Name: rr.Name, Type: rr.Type, Fields: map[string]string{field: rr.Data}},
+	}
+	var task apiTask
+	if err := p.do(ctx, http.MethodPut, zonePath(zone), body, &task); err != nil {
+		return err
+	}
+	p.getLogger().Info("[dreamhost] updating DNS record",
+		zap.String("zone", zone),
+		zap.String("name", rr.Name),
+		zap.String("from", current.Value),
+		zap.String("to", rr.Data),
+		zap.String("task_id", task.TaskID))
+	return p.waitForTask(ctx, task)
 }
 
 // waitForTask polls task until it finishes. success means DreamHost has

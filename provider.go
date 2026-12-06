@@ -2,6 +2,7 @@ package dreamhost
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -93,11 +94,90 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 	return created, nil
 }
 
-// SetRecords sets the records in the zone, either by updating existing records or creating new ones.
-// It returns the updated records.
+// SetRecords makes the given records the only ones in the zone for each
+// name and type among them, as libdns defines it: a record already there is
+// left alone, one no longer wanted is replaced in place by one that's
+// missing, and what's left over is deleted or created. It returns the
+// records it was given.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
+	type nameType struct{ name, typ string }
+	groups := make(map[nameType][]libdns.Record)
+	var order []nameType
+	for _, record := range records {
+		rr := record.RR()
+		key := nameType{rr.Name, rr.Type}
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], record)
+	}
 
-	return p.addDNSRecords(ctx, zone, records)
+	var set []libdns.Record
+	for _, key := range order {
+		if err := p.setGroup(ctx, zone, key.name, key.typ, groups[key]); err != nil {
+			return set, err
+		}
+		set = append(set, groups[key]...)
+	}
+	return set, nil
+}
+
+// setGroup makes records, all of one name and type, the only records of
+// that name and type in zone.
+func (p *Provider) setGroup(ctx context.Context, zone, name, typ string, records []libdns.Record) error {
+	field, ok := fieldNames[typ]
+	if !ok {
+		return fmt.Errorf("dreamhost: record type %s isn't supported", typ)
+	}
+	existing, err := p.listRecords(ctx, zone, name, typ)
+	if err != nil {
+		return err
+	}
+
+	kept := make([]bool, len(existing))
+	var missing []libdns.RR
+	for _, record := range records {
+		rr := record.RR()
+		found := false
+		for i, rec := range existing {
+			if !kept[i] && rec.Fields[field] == rr.Data {
+				kept[i], found = true, true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, rr)
+		}
+	}
+	var unwanted []apiRecord
+	for i, rec := range existing {
+		if kept[i] {
+			continue
+		}
+		if rec.IsProtected {
+			return fmt.Errorf("dreamhost: %s record %s=%q is managed by DreamHost and can't be replaced",
+				rec.Type, rec.Name, rec.Value)
+		}
+		unwanted = append(unwanted, rec)
+	}
+
+	for len(unwanted) > 0 && len(missing) > 0 {
+		if err := p.updateRecord(ctx, zone, unwanted[0], missing[0]); err != nil {
+			return err
+		}
+		unwanted, missing = unwanted[1:], missing[1:]
+	}
+	for _, rec := range unwanted {
+		if err := p.deleteAPIRecord(ctx, zone, rec); err != nil {
+			return err
+		}
+	}
+	for _, rr := range missing {
+		if err := p.createRecord(ctx, zone, rr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteRecords deletes the records from the zone. It returns the records that were deleted.
